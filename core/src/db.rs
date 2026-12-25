@@ -38,6 +38,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     ensure_added_columns,
     ensure_module_archive_and_task_agent,
     add_attachments,
+    add_task_project_indexes,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -59,10 +60,9 @@ const TASK_COLUMNS: &str = "t.id, t.project_id, t.lane_id, t.title, t.notes, t.s
 
 pub(crate) fn prepare(conn: &Connection) -> Result<(), CoreError> {
     // The app and the `openboard` command can write at once; wait for the other instead of failing.
-    // A 512 KB page cache instead of SQLite's 2 MB: a store is small, and the system's file cache
-    // holds the rest.
+    // A 4 MB page cache keeps working sets resident without pinning excessive memory.
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512;",
+        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -4096;",
     )?;
     // One migration per transaction, each reading the version inside it: the store opens its
     // connection with BEGIN IMMEDIATE, so a second process opening the file at the same moment waits
@@ -412,6 +412,16 @@ fn add_attachments(conn: &Connection) -> Result<(), CoreError> {
         );
         CREATE INDEX IF NOT EXISTS attachment_by_task ON attachment (task_id, created_at, id);
         ",
+    )?;
+    Ok(())
+}
+
+/// Restores `task_by_project` (dropped by earlier `task` table rebuilds) and indexes `(project_id, number)`
+/// so `tasks_in_project` and `task_by_number` avoid full table scans.
+fn add_task_project_indexes(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS task_by_project ON task (project_id, sort_order);
+         CREATE INDEX IF NOT EXISTS task_by_project_number ON task (project_id, number);",
     )?;
     Ok(())
 }
@@ -1511,9 +1521,18 @@ pub(crate) fn all_tasks(conn: &Connection) -> Result<Vec<TaskItem>, CoreError> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+pub(crate) fn next_task_sort_order(conn: &Connection, lane_id: &str, at_top: bool) -> Result<i64, CoreError> {
+    let sql = if at_top {
+        "SELECT COALESCE(MIN(sort_order), 1) - 1 FROM task WHERE lane_id = ?1"
+    } else {
+        "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM task WHERE lane_id = ?1"
+    };
+    Ok(conn.prepare_cached(sql)?.query_row([lane_id], |row| row.get(0))?)
+}
+
 pub(crate) fn task(conn: &Connection, id: &str) -> Result<TaskItem, CoreError> {
     let sql = format!("SELECT {TASK_COLUMNS} FROM task t WHERE t.id = ?1");
-    conn.query_row(&sql, [id], task_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
+    conn.prepare_cached(&sql)?.query_row([id], task_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
 /// If an import repeated a number, look through active tasks in sort order, then newest archived first.

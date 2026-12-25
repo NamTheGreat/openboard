@@ -26,6 +26,8 @@ struct IndexedProject {
     name: String,
     key: String,
     notes: String,
+    label_names: HashMap<String, String>,
+    module_names: HashMap<String, String>,
     modules: Vec<(Module, String)>,
     tasks: Vec<IndexedTask>,
 }
@@ -95,6 +97,79 @@ impl SearchIndex {
         results.tasks = scored_tasks.into_iter().take(limit as usize).map(|(_, task)| task.clone()).collect();
         Ok(results)
     }
+    /// Updates one active task in-place (or removes it when archived) if the cached index matches
+    /// `(changes_before, data_version)`. Otherwise leaves the index stale so the next search rebuilds.
+    pub(crate) fn apply_task_change(&mut self, conn: &Connection, changes_before: u64, task: &TaskItem) {
+        let Ok(data_version) = conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)) else {
+            return;
+        };
+        if self.version != Some((changes_before, data_version)) {
+            return;
+        }
+        let Some(project) = self.projects.iter_mut().find(|p| p.project.id == task.project_id) else {
+            return;
+        };
+        if task.archived_at.is_some() {
+            project.tasks.retain(|t| t.task.id != task.id);
+        } else {
+            let attachments =
+                project.tasks.iter().find(|t| t.task.id == task.id).map(|t| t.attachments.clone()).unwrap_or_default();
+            let updated = IndexedTask::from_task(
+                task.clone(),
+                &project.key,
+                &project.label_names,
+                &project.module_names,
+                attachments,
+            );
+            if let Some(existing) = project.tasks.iter_mut().find(|t| t.task.id == task.id) {
+                *existing = updated;
+            } else {
+                project.tasks.push(updated);
+            }
+        }
+        self.version = Some((conn.total_changes(), data_version));
+    }
+
+    /// Removes one task from the cached index if `(changes_before, data_version)` matches.
+    pub(crate) fn apply_task_remove(&mut self, conn: &Connection, changes_before: u64, task_id: &str) {
+        let Ok(data_version) = conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)) else {
+            return;
+        };
+        if self.version != Some((changes_before, data_version)) {
+            return;
+        }
+        for project in &mut self.projects {
+            let before = project.tasks.len();
+            project.tasks.retain(|t| t.task.id != task_id);
+            if project.tasks.len() != before {
+                break;
+            }
+        }
+        self.version = Some((conn.total_changes(), data_version));
+    }
+
+    /// Refreshes one task's indexed attachment filenames if `(changes_before, data_version)` matches.
+    pub(crate) fn apply_task_attachments(&mut self, conn: &Connection, changes_before: u64, task_id: &str) {
+        let Ok(data_version) = conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)) else {
+            return;
+        };
+        if self.version != Some((changes_before, data_version)) {
+            return;
+        }
+        let Ok(attachments) = db::attachments(conn, Some(task_id)) else {
+            return;
+        };
+        let names: Vec<String> = attachments.into_iter().map(|a| a.filename.to_lowercase()).collect();
+        for project in &mut self.projects {
+            if let Some(task) = project.tasks.iter_mut().find(|t| t.task.id == task_id) {
+                task.attachments = names;
+                self.version = Some((conn.total_changes(), data_version));
+                return;
+            }
+        }
+        // Task wasn't indexed (e.g. archived); still advance version cleanly.
+        self.version = Some((conn.total_changes(), data_version));
+    }
 }
 
 impl IndexedProject {
@@ -106,21 +181,16 @@ impl IndexedProject {
         let name = project.name.to_lowercase();
         let key = project.key.to_lowercase();
         let notes = project.notes.to_lowercase();
-        let labels: HashMap<_, _> =
+        let label_names: HashMap<_, _> =
             db::labels(conn, &project.id)?.into_iter().map(|label| (label.id, label.name.to_lowercase())).collect();
         let modules = db::modules(conn, Some(&project.id))?;
         let module_names: HashMap<_, _> =
-            modules.iter().map(|module| (module.id.as_str(), module.name.to_lowercase())).collect();
+            modules.iter().map(|module| (module.id.clone(), module.name.to_lowercase())).collect();
         let tasks = db::tasks_in_project(conn, &project.id)?
             .into_iter()
-            .map(|task| IndexedTask {
-                id: format!("{key}-{}", task.number),
-                title: task.title.to_lowercase(),
-                notes: task.notes.to_lowercase(),
-                labels: task.label_ids.iter().filter_map(|id| labels.get(id).cloned()).collect(),
-                module: task.module_id.as_deref().and_then(|id| module_names.get(id).cloned()),
-                attachments: attachments_by_task.get(&task.id).cloned().unwrap_or_default(),
-                task,
+            .map(|task| {
+                let attachments = attachments_by_task.get(&task.id).cloned().unwrap_or_default();
+                IndexedTask::from_task(task, &key, &label_names, &module_names, attachments)
             })
             .collect();
         let modules = modules
@@ -130,11 +200,29 @@ impl IndexedProject {
                 (module, text)
             })
             .collect();
-        Ok(Self { project, name, key, notes, modules, tasks })
+        Ok(Self { project, name, key, notes, label_names, module_names, modules, tasks })
     }
 }
 
 impl IndexedTask {
+    fn from_task(
+        task: TaskItem,
+        project_key: &str,
+        label_names: &HashMap<String, String>,
+        module_names: &HashMap<String, String>,
+        attachments: Vec<String>,
+    ) -> Self {
+        Self {
+            id: format!("{project_key}-{}", task.number),
+            title: task.title.to_lowercase(),
+            notes: task.notes.to_lowercase(),
+            labels: task.label_ids.iter().filter_map(|id| label_names.get(id).cloned()).collect(),
+            module: task.module_id.as_deref().and_then(|id| module_names.get(id).cloned()),
+            attachments,
+            task,
+        }
+    }
+
     fn score(&self, words: &[String], in_project: impl Fn(&str) -> bool) -> Option<u64> {
         let mut score = 0;
         let mut hits_task = false;

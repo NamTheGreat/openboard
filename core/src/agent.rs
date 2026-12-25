@@ -1023,10 +1023,17 @@ fn search_tasks(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let limit = args.0.get("limit").and_then(Value::as_u64).unwrap_or(20).min(100) as u32;
     let found = store.search(args.required("query")?, limit)?;
     let projects = store.projects(false)?;
+    let mut contexts: std::collections::HashMap<String, Context> = std::collections::HashMap::new();
     let mut results = Vec::new();
     for task in found.tasks {
+        if let Some(context) = contexts.get(&task.project_id) {
+            results.push(context.task_json(&task, false));
+            continue;
+        }
         if let Some(project) = projects.iter().find(|project| project.id == task.project_id) {
-            results.push(Context::load(store, project.clone())?.task_json(&task, false));
+            let context = Context::load(store, project.clone())?;
+            results.push(context.task_json(&task, false));
+            contexts.insert(task.project_id.clone(), context);
         }
     }
     Ok(json!(results))
@@ -1085,21 +1092,32 @@ fn prepare_task(store: &ProjectStore, context: &Context, args: &Args) -> Result<
 }
 
 fn execute_prepared_task(store: &ProjectStore, context: &Context, prepared: PreparedTask) -> Result<Value, CoreError> {
-    let created = store.create_task(prepared.lane_id, prepared.title, prepared.top)?;
-    let task = TaskItem {
+    let patch = TaskItem {
+        id: String::new(),
+        project_id: context.project.id.clone(),
+        lane_id: prepared.lane_id.clone(),
+        title: prepared.title.clone(),
         notes: prepared.notes,
-        priority: prepared.priority.unwrap_or(created.priority),
-        kind: prepared.kind.unwrap_or(created.kind),
+        status: TaskStatus::Todo,
+        priority: prepared.priority.unwrap_or(Priority::NoPriority),
         due_date: prepared.due_date,
+        sort_order: 0,
+        created_at: 0,
+        completed_at: None,
         commit_id: prepared.commit_id,
         commit_date: prepared.commit_date,
+        label_ids: Vec::new(),
+        kind: prepared.kind.unwrap_or(TaskKind::Task),
+        cycle_id: None,
         module_id: prepared.module_id,
-        ..created.clone()
+        archived_at: None,
+        agent: String::new(),
+        agent_session: crate::model::AgentSession::None,
+        agent_claim: String::new(),
+        number: 0,
     };
-    let mut task = if task != created { store.update_task(task)? } else { task };
-    if let Some(labels) = prepared.labels.filter(|labels| !labels.is_empty()) {
-        task = store.set_task_labels(task.id.clone(), labels)?;
-    }
+    let task =
+        store.create_task_with_details(prepared.lane_id, prepared.title, prepared.top, patch, prepared.labels)?;
     Ok(context.task_json(&task, true))
 }
 

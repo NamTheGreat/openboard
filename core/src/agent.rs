@@ -3209,4 +3209,52 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn create_task_with_details_writes_fields_labels_and_compact_mcp_json() {
+        let store = self::store();
+        let project = store.create_project("Alpha".into()).unwrap();
+        store.create_label(project.id.clone(), "Perf".into(), "blue".into()).unwrap();
+
+        let mcp_call = |name: &str, arguments: Value| {
+            let msg = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            handle_mcp(&store, &msg).unwrap()["result"].clone()
+        };
+
+        let created_res = mcp_call(
+            "create_task",
+            json!({
+                "project": project.key,
+                "title": "Single tx create",
+                "notes": "Initial notes",
+                "priority": "high",
+                "type": "improvement",
+                "due": "2026-12-31",
+                "labels": ["Perf"],
+            }),
+        );
+        assert_eq!(created_res["isError"], false, "{created_res}");
+        let raw_text = created_res["content"][0]["text"].as_str().unwrap();
+        assert!(!raw_text.contains('\n'), "expected compact MCP JSON, got: {raw_text}");
+
+        let created: Value = serde_json::from_str(raw_text).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["notes"], "Initial notes");
+        assert_eq!(created["priority"], "high");
+        assert_eq!(created["type"], "improvement");
+        assert_eq!(created["due"], "2026-12-31");
+        assert_eq!(created["labels"], json!(["Perf"]));
+
+        // get_history uses find_task_bare + HistoryEntryJson (omits empty outcome).
+        let history_res = mcp_call("get_history", json!({ "id": id }));
+        assert_eq!(history_res["isError"], false, "{history_res}");
+        let history_json: Value = serde_json::from_str(history_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let entries = history_json["history"].as_array().unwrap();
+        assert!(entries.len() >= 2, "{entries:?}");
+        assert!(entries.iter().all(|e| e.get("outcome").is_none()), "{entries:?}");
+        assert!(entries.iter().all(|e| e["change"].as_str().is_some_and(|s| s.starts_with('t'))));
+    }
 }

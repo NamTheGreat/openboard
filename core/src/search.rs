@@ -113,8 +113,15 @@ impl SearchIndex {
         if task.archived_at.is_some() {
             project.tasks.retain(|t| t.task.id != task.id);
         } else {
-            let attachments =
-                project.tasks.iter().find(|t| t.task.id == task.id).map(|t| t.attachments.clone()).unwrap_or_default();
+            let attachments = match project.tasks.iter().find(|t| t.task.id == task.id) {
+                Some(existing) => existing.attachments.clone(),
+                None => {
+                    let Ok(rows) = db::attachments(conn, Some(&task.id)) else {
+                        return;
+                    };
+                    rows.into_iter().map(|a| a.filename.to_lowercase()).collect()
+                }
+            };
             let updated = IndexedTask::from_task(
                 task.clone(),
                 &project.key,
@@ -298,6 +305,66 @@ mod tests {
         store.remove_attachment(attached.id).unwrap();
         let after = store.search_tasks("invoice".into(), 10).unwrap();
         assert_eq!(after.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec![notes_task.id.as_str()]);
+
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn incremental_index_tracks_edits_labels_archive_restore_with_attachments_and_delete() {
+        let root = std::env::temp_dir().join(format!("openboard-search-inc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("design-spec.pdf");
+        std::fs::write(&src, b"%PDF-1.4").unwrap();
+
+        let store = ProjectStore::open(root.join("OpenBoard.sqlite").to_string_lossy().into_owned()).unwrap();
+        let project = store.create_project("Core".into()).unwrap();
+        let label = store.create_label(project.id.clone(), "Perf".into(), "blue".into()).unwrap();
+        let todo = store
+            .lanes(project.id.clone())
+            .unwrap()
+            .into_iter()
+            .find(|lane| lane.status == crate::model::TaskStatus::Todo)
+            .unwrap();
+
+        // Warm the index before any mutations so every subsequent check exercises incremental patching.
+        assert!(store.search_tasks("keyboard".into(), 10).unwrap().is_empty());
+
+        let task = store.create_task(todo.id, "Sidebar layout".into(), false).unwrap();
+        assert_eq!(store.search_tasks("sidebar".into(), 10).unwrap().len(), 1);
+
+        // Title edit + pre-split title_words prefix matching.
+        let edited = store
+            .update_task(crate::model::TaskItem {
+                title: "Sidebar keyboard".into(),
+                notes: "shortcut handling".into(),
+                ..task.clone()
+            })
+            .unwrap();
+        assert_eq!(store.search_tasks("key".into(), 10).unwrap().len(), 1);
+        assert_eq!(store.search_tasks("shortcut".into(), 10).unwrap().len(), 1);
+
+        // Label update.
+        store.set_task_labels(edited.id.clone(), vec![label.id]).unwrap();
+        assert_eq!(store.search_tasks("perf".into(), 10).unwrap().len(), 1);
+
+        // Attachment indexing survives archive -> restore.
+        store.add_attachment(edited.id.clone(), src.to_string_lossy().into_owned(), None).unwrap();
+        assert_eq!(store.search_tasks("design-spec".into(), 10).unwrap().len(), 1);
+
+        store.archive_task(edited.id.clone()).unwrap();
+        assert!(store.search_tasks("design-spec".into(), 10).unwrap().is_empty());
+        assert!(store.search_tasks("keyboard".into(), 10).unwrap().is_empty());
+
+        store.restore_task(edited.id.clone()).unwrap();
+        assert_eq!(store.search_tasks("keyboard".into(), 10).unwrap().len(), 1);
+        let restored_hits = store.search_tasks("design-spec".into(), 10).unwrap();
+        assert_eq!(restored_hits.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec![edited.id.as_str()]);
+
+        // Delete removes task from index immediately.
+        store.delete_task(edited.id).unwrap();
+        assert!(store.search_tasks("keyboard".into(), 10).unwrap().is_empty());
+        assert!(store.search_tasks("design-spec".into(), 10).unwrap().is_empty());
 
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();

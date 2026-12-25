@@ -63,10 +63,11 @@ const TASK_COLUMNS_BULK: &str = "t.id, t.project_id, t.lane_id, t.title, t.notes
 
 pub(crate) fn prepare(conn: &Connection) -> Result<(), CoreError> {
     // The app and the `openboard` command can write at once; wait for the other instead of failing.
-    // A 4 MB page cache and 64 MB mmap avoid macOS purgeable page pin/unpin overhead on reads.
-    // Explicit synchronous = NORMAL matches WAL best practice across platforms.
+    // A 512 KB page cache keeps idle memory small (the system's file cache holds the rest),
+    // while 64 MB mmap avoids macOS purgeable page pin/unpin overhead on reads.
+    // Leave SQLite's default synchronous = FULL so writes remain durable across crashes and non-WAL fallbacks.
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -4096; PRAGMA mmap_size = 67108864;",
+        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -512; PRAGMA mmap_size = 67108864;",
     )?;
     // One migration per transaction, each reading the version inside it: the store opens its
     // connection with BEGIN IMMEDIATE, so a second process opening the file at the same moment waits

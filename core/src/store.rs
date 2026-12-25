@@ -3844,4 +3844,67 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn create_task_preserves_order_without_lane_order_feed_entries() {
+        let store = store();
+        let project = store.create_project("Perf".into()).unwrap();
+        let todo =
+            store.lanes(project.id.clone()).unwrap().into_iter().find(|lane| lane.status == TaskStatus::Todo).unwrap();
+        let since = store.latest_change().unwrap();
+
+        let first = store.create_task(todo.id.clone(), "First".into(), false).unwrap();
+        let second = store.create_task(todo.id.clone(), "Second".into(), false).unwrap();
+        let top = store.create_task(todo.id.clone(), "Top".into(), true).unwrap();
+        let third = store.create_task(todo.id.clone(), "Third".into(), false).unwrap();
+
+        let titles: Vec<String> = store.tasks(project.id).unwrap().into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, vec!["Top", "First", "Second", "Third"]);
+        assert!(top.sort_order < first.sort_order);
+        assert!(first.sort_order < second.sort_order);
+        assert!(second.sort_order < third.sort_order);
+
+        let lane_order_rows = store
+            .changes_since(since, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|line| line["entity"] == "lane" && line["op"] == "order" && line["field"] == "tasks")
+            .count();
+        assert_eq!(lane_order_rows, 0);
+    }
+
+    #[test]
+    fn task_counts_and_project_indexes_work_as_expected() {
+        let store = store();
+        let project = store.create_project("Idx".into()).unwrap();
+        let lanes = store.lanes(project.id.clone()).unwrap();
+        let todo = lanes.iter().find(|l| l.status == TaskStatus::Todo).unwrap();
+        let done = lanes.iter().find(|l| l.status == TaskStatus::Done).unwrap();
+
+        let _open = store.create_task(todo.id.clone(), "Open".into(), false).unwrap();
+        let _done = store.create_task(done.id.clone(), "Finished".into(), false).unwrap();
+        let archived = store.create_task(todo.id.clone(), "Archived".into(), false).unwrap();
+        store.archive_task(archived.id).unwrap();
+
+        let conn = store.connection();
+        assert_eq!(db::task_counts_in_project(&conn, &project.id).unwrap(), (1, 1));
+
+        let plan_list: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM task WHERE project_id = ?1 AND archived_at IS NULL ORDER BY sort_order",
+                [&project.id],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan_list.contains("task_by_project"), "unexpected plan: {plan_list}");
+
+        let plan_num: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM task WHERE project_id = ?1 AND number = ?2 ORDER BY archived_at DESC NULLS FIRST, CASE WHEN archived_at IS NULL THEN sort_order END LIMIT 1",
+                rusqlite::params![&project.id, 1_i64],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan_num.contains("task_by_project_number"), "unexpected plan: {plan_num}");
+    }
 }

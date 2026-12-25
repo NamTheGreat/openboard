@@ -674,15 +674,21 @@ fn project_by_key(store: &ProjectStore, key: &str) -> Result<Project, CoreError>
 
 /// `WEB-12` → the project's context and the task.
 fn find_task(store: &ProjectStore, id: &str) -> Result<(Context, TaskItem), CoreError> {
+    let (project, task) = find_task_bare(store, id)?;
+    Ok((Context::load(store, project)?, task))
+}
+
+/// `WEB-12` → the project and the task, without loading lanes, labels, or modules.
+fn find_task_bare(store: &ProjectStore, id: &str) -> Result<(Project, TaskItem), CoreError> {
     let id = id.trim();
     let (key, number) = id
         .rsplit_once('-')
         .and_then(|(key, number)| number.parse::<i64>().ok().map(|number| (key, number)))
         .ok_or_else(|| CoreError::invalid(format!("'{id}' is not a task id. Ids look like WEB-12.")))?;
-    let context = Context::load(store, project_by_key(store, key)?)?;
-    let task = crate::db::task_by_number(&store.connection(), &context.project.id, number)?
+    let project = project_by_key(store, key)?;
+    let task = crate::db::task_by_number(&store.connection(), &project.id, number)?
         .ok_or_else(|| CoreError::invalid(format!("No task {id}.")))?;
-    Ok((context, task))
+    Ok((project, task))
 }
 
 fn parse_priority(text: &str) -> Result<Priority, CoreError> {
@@ -708,8 +714,7 @@ fn list_projects(store: &ProjectStore) -> Result<Value, CoreError> {
 
 fn project_json(store: &ProjectStore, project: Project) -> Result<Value, CoreError> {
     let context = Context::load(store, project)?;
-    let tasks = store.tasks(context.project.id.clone())?;
-    let open = tasks.iter().filter(|task| task.status != TaskStatus::Done).count();
+    let (open, done) = crate::db::task_counts_in_project(&store.connection(), &context.project.id)?;
     Ok(json!({
         "key": context.project.key,
         "name": context.project.name,
@@ -717,7 +722,7 @@ fn project_json(store: &ProjectStore, project: Project) -> Result<Value, CoreErr
         "color": context.project.color,
         "repository": store.project_repository(context.project.id.clone())?,
         "open_tasks": open,
-        "done_tasks": tasks.len() - open,
+        "done_tasks": done,
         "lanes": context.lanes.iter().map(|lane| json!({ "name": lane.name, "status": lane.status.as_str() })).collect::<Vec<_>>(),
         "labels": context.labels.iter().map(|label| label.name.clone()).collect::<Vec<_>>(),
         "modules": context.modules.iter().map(|module| module.name.clone()).collect::<Vec<_>>(),
@@ -977,26 +982,36 @@ fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     Ok(value)
 }
 
+#[derive(serde::Serialize)]
+struct HistoryEntryJson {
+    change: String,
+    at: i64,
+    field: String,
+    from: String,
+    to: String,
+    actor: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    outcome: String,
+}
+
 /// A task's History as agents see it. `change` (`t12`) is what `restore_change` takes.
-fn task_history(store: &ProjectStore, task: &TaskItem, actor: Option<&str>) -> Result<Vec<Value>, CoreError> {
+fn task_history(
+    store: &ProjectStore,
+    task: &TaskItem,
+    actor: Option<&str>,
+) -> Result<Vec<HistoryEntryJson>, CoreError> {
     Ok(store
         .task_history(task.id.clone())?
         .into_iter()
         .filter(|change| actor.is_none_or(|actor| change.actor == actor))
-        .map(|change| {
-            let mut entry = json!({
-                "change": format!("t{}", change.seq),
-                "at": change.at,
-                "field": change.field,
-                "from": change.old_value,
-                "to": change.new_value,
-                "actor": change.actor,
-            });
-            // Only changes from another device have one: `older` ones weren't applied.
-            if !change.outcome.is_empty() {
-                entry["outcome"] = json!(change.outcome);
-            }
-            entry
+        .map(|change| HistoryEntryJson {
+            change: format!("t{}", change.seq),
+            at: change.at,
+            field: change.field,
+            from: change.old_value,
+            to: change.new_value,
+            actor: change.actor,
+            outcome: change.outcome,
         })
         .collect())
 }
@@ -1007,8 +1022,8 @@ fn get_history(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let id = args.required("id")?;
     let actor = args.text("actor").filter(|actor| !actor.is_empty());
     if id.contains('-') {
-        let (context, task) = find_task(store, &id)?;
-        let name = format!("{}-{}", context.project.key, task.number);
+        let (project, task) = find_task_bare(store, &id)?;
+        let name = format!("{}-{}", project.key, task.number);
         return Ok(json!({ "id": name, "history": task_history(store, &task, actor.as_deref())? }));
     }
     let project = project_by_key(store, &id)?;
@@ -1647,7 +1662,7 @@ pub fn handle_mcp(store: &Arc<ProjectStore>, message: &Value) -> Option<Value> {
             // Tool errors are answers the agent can read and fix, not protocol errors.
             let (text, is_error) = if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
                 match missing_argument(tool, &args).map_or_else(|| call(store, name, &args), Err) {
-                    Ok(value) => (serde_json::to_string_pretty(&value).unwrap_or_default(), false),
+                    Ok(value) => (serde_json::to_string(&value).unwrap_or_default(), false),
                     Err(error) => (error.to_string(), true),
                 }
             } else {

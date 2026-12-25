@@ -36,6 +36,7 @@ struct IndexedTask {
     task: TaskItem,
     id: String,
     title: String,
+    title_words: Vec<String>,
     notes: String,
     labels: Vec<String>,
     module: Option<String>,
@@ -212,9 +213,13 @@ impl IndexedTask {
         module_names: &HashMap<String, String>,
         attachments: Vec<String>,
     ) -> Self {
+        let title = task.title.to_lowercase();
+        let title_words =
+            title.split(|c: char| !c.is_alphanumeric()).filter(|part| !part.is_empty()).map(str::to_string).collect();
         Self {
             id: format!("{project_key}-{}", task.number),
-            title: task.title.to_lowercase(),
+            title,
+            title_words,
             notes: task.notes.to_lowercase(),
             labels: task.label_ids.iter().filter_map(|id| label_names.get(id).cloned()).collect(),
             module: task.module_id.as_deref().and_then(|id| module_names.get(id).cloned()),
@@ -234,7 +239,7 @@ impl IndexedTask {
                 80
             } else if self.title.starts_with(word) {
                 40
-            } else if self.title.split(|c: char| !c.is_alphanumeric()).any(|part| part.starts_with(word)) {
+            } else if self.title_words.iter().any(|part| part.starts_with(word)) {
                 30
             } else if self.title.contains(word) {
                 20
